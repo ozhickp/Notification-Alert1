@@ -25,19 +25,22 @@ use PhpOffice\PhpSpreadsheet\Style\Fill;
 
 $type      = $_GET['type'] ?? '';
 $day       = $_GET['day'] ?? 'all';
-$condition = $_GET['condition'] ?? 'alert'; // 'alert' (H-1 s.d H-7) atau 'overdue' (H+0 dst)
+$condition = $_GET['condition'] ?? 'alert'; // 'alert' (H-1 s.d H-7), 'overdue' (H+0 dst), atau 'reminder' (H-8 s.d batas reminder_activity)
 
 if (!in_array($type, ['predictive', 'preventive'], true)) {
     http_response_code(400);
     die('Parameter type tidak valid.');
 }
-if (!in_array($condition, ['alert', 'overdue'], true)) {
+if (!in_array($condition, ['alert', 'overdue', 'reminder'], true)) {
     http_response_code(400);
     die('Parameter condition tidak valid.');
 }
 
 $validOverdueDays = ['all', '0', '1', '2', '3', '4', '5', '6', '7', 'over7'];
-if ($condition === 'alert') {
+if ($condition === 'reminder') {
+    // Reminder tidak punya filter hari (rentang berbeda per jadwal sesuai reminder_activity)
+    $day = 'all';
+} elseif ($condition === 'alert') {
     if ($day !== 'all' && !ctype_digit((string)$day)) {
         http_response_code(400);
         die('Parameter day tidak valid.');
@@ -59,7 +62,11 @@ $pdo->exec("UPDATE {$table} SET remaining_day = DATEDIFF(change_date_plan, CURDA
 
 // ── Query data sesuai filter ──────────────────────────────────────────────────
 $params = [];
-if ($condition === 'alert') {
+if ($condition === 'reminder') {
+    // Sama dengan logika card Reminder di dashboard:
+    // remaining_day > 7 DAN <= reminder_activity (default 30 jika NULL)
+    $where = "remaining_day > 7 AND remaining_day <= COALESCE(reminder_activity, 30)";
+} elseif ($condition === 'alert') {
     $where = "remaining_day BETWEEN 1 AND 7";
     if ($day !== 'all') {
         $where .= " AND remaining_day = :day";
@@ -94,11 +101,14 @@ $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 // ── Susun workbook ────────────────────────────────────────────────────────────
 $isPrev         = $type === 'preventive';
 $isOverdue      = $condition === 'overdue';
-$themeHex       = $isOverdue ? 'B91C1C' : ($isPrev ? '7A1355' : '124DA1'); // merah utk overdue, magenta utk preventive, biru utk predictive
+$isReminder     = $condition === 'reminder';
+$themeHex       = $isOverdue ? 'B91C1C' : ($isReminder ? 'C2410C' : ($isPrev ? '7A1355' : '124DA1')); // merah utk overdue, oranye utk reminder, magenta utk preventive, biru utk predictive
 $label          = $isPrev ? 'Preventive' : 'Predictive';
-$conditionLabel = $isOverdue ? 'Overdue' : 'Alert';
+$conditionLabel = $isOverdue ? 'Overdue' : ($isReminder ? 'Reminder' : 'Alert');
 
-if ($condition === 'alert') {
+if ($condition === 'reminder') {
+    $dayLabel = 'H-8 s.d Batas Reminder';
+} elseif ($condition === 'alert') {
     $dayLabel = $day === 'all' ? 'Semua Hari (H-1 s.d H-7)' : ('H-' . (int)$day);
 } else {
     if ($day === 'all') {

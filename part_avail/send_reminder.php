@@ -15,26 +15,60 @@ function sendMail(string $to, string $subject, string $body): bool
     'subject'     => $subject,
     'htmlContent' => $body,
   ]);
-  $ch = curl_init('https://api.brevo.com/v3/smtp/email');
-  curl_setopt_array($ch, [
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_POST           => true,
-    CURLOPT_POSTFIELDS     => $payload,
-    CURLOPT_HTTPHEADER     => [
-      'accept: application/json',
-      'api-key: ' . BREVO_API_KEY,
-      'content-type: application/json',
-    ],
-    CURLOPT_TIMEOUT        => 20,
-    CURLOPT_SSL_VERIFYPEER => false,
-    CURLOPT_SSL_VERIFYHOST => false,
-  ]);
-  $response = curl_exec($ch);
-  $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-  $curlErr  = curl_error($ch);
-  curl_close($ch);
-  if ($curlErr) {
-    error_log('[Reminder] cURL error ke ' . $to . ': ' . $curlErr);
+  $url     = 'https://api.brevo.com/v3/smtp/email';
+  $headers = [
+    'accept: application/json',
+    'api-key: ' . BREVO_API_KEY,
+    'content-type: application/json',
+  ];
+  $response = false;
+  $httpCode = 0;
+  $sendErr  = '';
+
+  if (function_exists('curl_init')) {
+    // Jalur utama: ekstensi cURL tersedia
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+      CURLOPT_RETURNTRANSFER => true,
+      CURLOPT_POST           => true,
+      CURLOPT_POSTFIELDS     => $payload,
+      CURLOPT_HTTPHEADER     => $headers,
+      CURLOPT_TIMEOUT        => 20,
+      CURLOPT_SSL_VERIFYPEER => false,
+      CURLOPT_SSL_VERIFYHOST => false,
+    ]);
+    $response = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $sendErr  = curl_error($ch);
+    curl_close($ch);
+  } else {
+    // Fallback: ekstensi cURL tidak termuat (mis. XAMPP) -> pakai stream PHP.
+    // Butuh allow_url_fopen = On dan ekstensi openssl aktif.
+    $ctx = stream_context_create([
+      'http' => [
+        'method'        => 'POST',
+        'header'        => implode("\r\n", $headers),
+        'content'       => $payload,
+        'timeout'       => 20,
+        'ignore_errors' => true, // supaya body & status tetap terbaca saat HTTP non-2xx
+      ],
+      'ssl' => [
+        'verify_peer'      => false,
+        'verify_peer_name' => false,
+      ],
+    ]);
+    $response = @file_get_contents($url, false, $ctx);
+    if (isset($http_response_header[0]) && preg_match('#HTTP/\S+\s+(\d{3})#', $http_response_header[0], $m)) {
+      $httpCode = (int)$m[1];
+    }
+    if ($response === false && $httpCode === 0) {
+      $lastErr  = error_get_last();
+      $sendErr  = $lastErr['message'] ?? 'request gagal (cek allow_url_fopen & ekstensi openssl)';
+    }
+  }
+
+  if ($sendErr) {
+    error_log('[Reminder] Gagal kirim request email ke ' . $to . ': ' . $sendErr);
     return false;
   }
   $ok = $httpCode === 201;

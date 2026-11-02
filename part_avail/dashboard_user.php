@@ -3397,7 +3397,8 @@ HTML;
                     const allItems = SCHED_BY_STATUS[status] || [];
                     const isAlert = status === 'alert';
                     const isOverdue = status === 'overdue';
-                    statusModalCondition.predictive = isOverdue ? 'overdue' : 'alert';
+                    const isReminder = status === 'reminder';
+                    statusModalCondition.predictive = isOverdue ? 'overdue' : (isReminder ? 'reminder' : 'alert');
                     dayFilterState.predictive = 'all';
 
                     document.getElementById('statusModalHeader').style.background = cfg.bg || '#334155';
@@ -3405,8 +3406,9 @@ HTML;
                     const dayFilterWrap = document.getElementById('statusModalDayFilter');
                     const exportBtn = document.getElementById('statusModalExportBtn');
                     dayFilterWrap.classList.toggle('hidden', !(isAlert || isOverdue));
-                    exportBtn.classList.toggle('hidden', !(isAlert || isOverdue));
-                    if (isAlert || isOverdue) exportBtn.classList.add('flex');
+                    // Export Excel juga tersedia untuk Reminder (tanpa filter hari)
+                    exportBtn.classList.toggle('hidden', !(isAlert || isOverdue || isReminder));
+                    if (isAlert || isOverdue || isReminder) exportBtn.classList.add('flex');
                     else exportBtn.classList.remove('flex');
 
                     function refresh() {
@@ -4131,7 +4133,8 @@ HTML;
                     const allItems = PREV_BY_STATUS[status] || [];
                     const isAlert = status === 'alert';
                     const isOverdue = status === 'overdue';
-                    statusModalCondition.preventive = isOverdue ? 'overdue' : 'alert';
+                    const isReminder = status === 'reminder';
+                    statusModalCondition.preventive = isOverdue ? 'overdue' : (isReminder ? 'reminder' : 'alert');
                     dayFilterState.preventive = 'all';
 
                     document.getElementById('prevStatusModalHeader').style.background = cfg.bg || '#7a1355';
@@ -4139,8 +4142,9 @@ HTML;
                     const dayFilterWrap = document.getElementById('prevStatusModalDayFilter');
                     const exportBtn = document.getElementById('prevStatusModalExportBtn');
                     dayFilterWrap.classList.toggle('hidden', !(isAlert || isOverdue));
-                    exportBtn.classList.toggle('hidden', !(isAlert || isOverdue));
-                    if (isAlert || isOverdue) exportBtn.classList.add('flex');
+                    // Export Excel juga tersedia untuk Reminder (tanpa filter hari)
+                    exportBtn.classList.toggle('hidden', !(isAlert || isOverdue || isReminder));
+                    if (isAlert || isOverdue || isReminder) exportBtn.classList.add('flex');
                     else exportBtn.classList.remove('flex');
 
                     function refresh() {
