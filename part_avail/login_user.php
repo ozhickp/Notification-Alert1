@@ -8,6 +8,10 @@ $redirect_map = [
     ROLE_ADMIN_CONROD      => ['dashboard_report.php'],
 ];
 
+// Semua halaman yang diizinkan untuk role mana pun (dipakai untuk isi hidden input form).
+// Cukup ubah $redirect_map di atas, daftar ini ikut otomatis.
+$all_redirects = array_values(array_unique(array_merge(...array_values($redirect_map))));
+
 function resolveRedirect(string $role, string $requested, array $redirect_map): string
 {
     $allowed = $redirect_map[$role] ?? ['dashboard_report.php'];
@@ -15,7 +19,7 @@ function resolveRedirect(string $role, string $requested, array $redirect_map): 
 }
 
 $requestedRedirect = trim($_GET['redirect'] ?? $_POST['redirect'] ?? '');
-$redirect = in_array($requestedRedirect, ['dashboard_user.php', 'dashboard_part.php', 'history_maintenance.php', 'dashboard_report.php', 'approval_checksheet.php'], true)
+$redirect = in_array($requestedRedirect, $all_redirects, true)
     ? $requestedRedirect
     : 'dashboard_user.php'; // dipakai cuma buat isi hidden input form, nilai final tetap dihitung ulang lewat resolveRedirect()
 

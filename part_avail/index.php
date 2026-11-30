@@ -270,6 +270,14 @@ unset($_SESSION['checksheet_unlocked'], $_SESSION['checksheet_unlocked_at']);
                 <span class="w-2 h-2 rounded-full animate-pulse" style="background:#5f0f40;"></span>
                 <span class="text-[11px] font-bold text-slate-400 uppercase tracking-widest">Version 1.3</span>
             </div>
+
+            <!-- User Management -->
+            <a href="user_management.php"
+                class="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-300 bg-white text-xs font-bold text-slate-600 hover:bg-slate-800 hover:border-slate-800 hover:text-white transition-all duration-300">
+                <i class="fas fa-users-gear"></i>
+                User Management
+            </a>
+
             <div class="flex items-center gap-1 text-xs text-slate-400 font-medium italic">
                 <i class="far fa-copyright text-[10px]"></i>
                 <span>MT-YDN</span>
