@@ -1,428 +1,327 @@
 <?php
-/**
- * user_management.php - Maintenance Hub
- *
- * ASUMSI (sesuaikan dengan project kamu):
- *  1. Koneksi database diambil dari config.php (menyediakan variabel $pdo, sama seperti login_user.php).
- *  2. Tabel `users` dengan kolom: id, username, nik, full_name, password, role, created_at
- *     (SQL contoh ada di paling bawah file ini).
- *  3. Session login menyimpan: $_SESSION['role'] dan $_SESSION['username'].
- *  4. Hanya role 'superadmin' yang boleh membuka halaman ini.
- */
-
-if (session_status() === PHP_SESSION_NONE) session_start();
-
-/* ---------- AKSES: hanya superadmin ---------- */
-if (empty($_SESSION['username']) || ($_SESSION['role'] ?? '') !== 'superadmin') {
-    header('Location: login_admin.php?redirect=user_management.php');
-    exit;
-}
-
-/* ---------- KONEKSI (dari config.php, menyediakan $pdo) ---------- */
+session_start();
 require_once __DIR__ . '/config.php';
 
-/* ---------- KONSTANTA ---------- */
-const ROLES = [
-    'superadmin'        => 'Super Admin',
-    'admin_maintenance' => 'Admin Maintenance',
-    'admin_conrod'      => 'Admin Conrod',
-    'technician'        => 'Technician',
+$redirect_map = [
+    ROLE_ADMIN_MAINTENANCE => ['dashboard_user.php', 'dashboard_part.php', 'history_maintenance.php', 'dashboard_report.php', 'approval_checksheet.php'],
+    ROLE_TECHNICIAN        => ['dashboard_report.php'],
+    ROLE_ADMIN_CONROD      => ['dashboard_report.php'],
 ];
 
-/* ---------- CSRF ---------- */
-if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32));
-$csrf = $_SESSION['csrf'];
+// Semua halaman yang diizinkan untuk role mana pun (dipakai untuk isi hidden input form).
+// Cukup ubah $redirect_map di atas, daftar ini ikut otomatis.
+$all_redirects = array_values(array_unique(array_merge(...array_values($redirect_map))));
 
-function e($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
-function flash($type, $msg) { $_SESSION['flash'] = ['type' => $type, 'msg' => $msg]; }
+function resolveRedirect(string $role, string $requested, array $redirect_map): string
+{
+    $allowed = $redirect_map[$role] ?? ['dashboard_report.php'];
+    return in_array($requested, $allowed, true) ? $requested : $allowed[0];
+}
 
-/* ---------- HANDLE POST ---------- */
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (!hash_equals($csrf, $_POST['csrf'] ?? '')) {
-        flash('error', 'Sesi tidak valid. Silakan coba lagi.');
-        header('Location: user_management.php');
-        exit;
-    }
+$requestedRedirect = trim($_GET['redirect'] ?? $_POST['redirect'] ?? '');
+$redirect = in_array($requestedRedirect, $all_redirects, true)
+    ? $requestedRedirect
+    : 'dashboard_user.php'; // dipakai cuma buat isi hidden input form, nilai final tetap dihitung ulang lewat resolveRedirect()
 
-    $action = $_POST['action'] ?? '';
-
-    try {
-        if ($action === 'add') {
-            $username  = trim($_POST['username'] ?? '');
-            $nik       = trim($_POST['nik'] ?? '');
-            $full_name = trim($_POST['full_name'] ?? '');
-            $role      = $_POST['role'] ?? '';
-            $password  = $_POST['password'] ?? '';
-
-            if ($username === '' || $full_name === '' || !isset(ROLES[$role])) {
-                throw new RuntimeException('Username, nama lengkap, dan role wajib diisi.');
-            }
-            if (strlen($password) < 6) {
-                throw new RuntimeException('Password minimal 6 karakter.');
-            }
-
-            $chk = $pdo->prepare('SELECT COUNT(*) FROM users WHERE username = ? OR (? <> "" AND nik = ?)');
-            $chk->execute([$username, $nik, $nik]);
-            if ($chk->fetchColumn() > 0) {
-                throw new RuntimeException('Username atau NIK sudah terdaftar.');
-            }
-
-            $ins = $pdo->prepare('INSERT INTO users (username, nik, full_name, password, role) VALUES (?, ?, ?, ?, ?)');
-            $ins->execute([$username, $nik !== '' ? $nik : null, $full_name, password_hash($password, PASSWORD_DEFAULT), $role]);
-            flash('success', "User \"$username\" berhasil ditambahkan.");
-
-        } elseif ($action === 'edit') {
-            $id        = (int)($_POST['id'] ?? 0);
-            $username  = trim($_POST['username'] ?? '');
-            $nik       = trim($_POST['nik'] ?? '');
-            $full_name = trim($_POST['full_name'] ?? '');
-            $role      = $_POST['role'] ?? '';
-            $password  = $_POST['password'] ?? '';
-
-            if ($id <= 0 || $username === '' || $full_name === '' || !isset(ROLES[$role])) {
-                throw new RuntimeException('Data tidak lengkap.');
-            }
-
-            $chk = $pdo->prepare('SELECT COUNT(*) FROM users WHERE (username = ? OR (? <> "" AND nik = ?)) AND id <> ?');
-            $chk->execute([$username, $nik, $nik, $id]);
-            if ($chk->fetchColumn() > 0) {
-                throw new RuntimeException('Username atau NIK sudah dipakai user lain.');
-            }
-
-            // Cegah superadmin menurunkan role dirinya sendiri
-            $me = $pdo->prepare('SELECT id FROM users WHERE username = ?');
-            $me->execute([$_SESSION['username']]);
-            $myId = (int)$me->fetchColumn();
-            if ($id === $myId && $role !== 'superadmin') {
-                throw new RuntimeException('Kamu tidak bisa menurunkan role akunmu sendiri.');
-            }
-
-            if ($password !== '') {
-                if (strlen($password) < 6) throw new RuntimeException('Password minimal 6 karakter.');
-                $upd = $pdo->prepare('UPDATE users SET username=?, nik=?, full_name=?, role=?, password=? WHERE id=?');
-                $upd->execute([$username, $nik !== '' ? $nik : null, $full_name, $role, password_hash($password, PASSWORD_DEFAULT), $id]);
-            } else {
-                $upd = $pdo->prepare('UPDATE users SET username=?, nik=?, full_name=?, role=? WHERE id=?');
-                $upd->execute([$username, $nik !== '' ? $nik : null, $full_name, $role, $id]);
-            }
-            flash('success', 'User berhasil diperbarui.');
-
-        } elseif ($action === 'delete') {
-            $id = (int)($_POST['id'] ?? 0);
-
-            $me = $pdo->prepare('SELECT id FROM users WHERE username = ?');
-            $me->execute([$_SESSION['username']]);
-            if ($id === (int)$me->fetchColumn()) {
-                throw new RuntimeException('Kamu tidak bisa menghapus akunmu sendiri.');
-            }
-
-            $del = $pdo->prepare('DELETE FROM users WHERE id = ?');
-            $del->execute([$id]);
-            flash('success', 'User berhasil dihapus.');
-        }
-    } catch (RuntimeException $ex) {
-        flash('error', $ex->getMessage());
-    } catch (PDOException $ex) {
-        flash('error', 'Terjadi kesalahan database.');
-    }
-
-    header('Location: user_management.php');
+// Kalau sudah login sebagai salah satu role non-superadmin, langsung lempar
+// ke halaman yang sesuai izin rolenya (bukan sekadar $redirect mentah).
+if (isset($_SESSION['user_id'], $_SESSION['role']) && in_array($_SESSION['role'], [ROLE_ADMIN_MAINTENANCE, ROLE_TECHNICIAN, ROLE_ADMIN_CONROD], true)) {
+    header('Location: ' . resolveRedirect($_SESSION['role'], $requestedRedirect, $redirect_map));
     exit;
 }
 
-/* ---------- DATA ---------- */
-$q          = trim($_GET['q'] ?? '');
-$roleFilter = $_GET['role'] ?? '';
+$error = '';
 
-$sql    = 'SELECT id, username, nik, full_name, role, created_at FROM users WHERE 1=1';
-$params = [];
-if ($q !== '') {
-    $sql .= ' AND (username LIKE ? OR full_name LIKE ? OR nik LIKE ?)';
-    $like = "%$q%";
-    array_push($params, $like, $like, $like);
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $identifier = trim($_POST['identifier'] ?? '');
+    $password   = $_POST['password'] ?? '';
+
+    if (empty($identifier) || empty($password)) {
+        $error = 'Username/email dan password wajib diisi.';
+    } else {
+        // Cari user berdasarkan username ATAU email, role selain superadmin
+        $stmt = $pdo->prepare("
+            SELECT id, username, email_user, nik, password, role, is_active
+            FROM users
+            WHERE (username = ? OR email_user = ? OR nik = ?)
+              AND role IN ('admin_maintenance', 'technician', 'admin_conrod')
+            LIMIT 1
+        ");
+        $stmt->execute([$identifier, $identifier, $identifier]);
+        $user = $stmt->fetch();
+
+        if (!$user) {
+            $error = 'Akun tidak ditemukan atau bukan akun pengguna.';
+        } elseif (!$user['is_active']) {
+            $error = 'Akun Anda tidak aktif. Hubungi administrator.';
+        } elseif (!password_verify($password, $user['password'])) {
+            $error = 'Password salah.';
+        } else {
+            // Login berhasil
+            session_regenerate_id(true);
+            $_SESSION['user_id']   = $user['id'];
+            $_SESSION['username']  = $user['username'];
+            $_SESSION['role']      = $user['role'];
+            $_SESSION['nik']       = $user['nik'] ?? null;
+            header('Location: ' . resolveRedirect($user['role'], $requestedRedirect, $redirect_map));
+            exit;
+        }
+    }
 }
-if (isset(ROLES[$roleFilter])) {
-    $sql .= ' AND role = ?';
-    $params[] = $roleFilter;
-}
-$sql .= ' ORDER BY FIELD(role, "superadmin","admin_maintenance","admin_conrod","technician"), full_name';
-
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$users = $stmt->fetchAll();
-
-$flash = $_SESSION['flash'] ?? null;
-unset($_SESSION['flash']);
-
-$roleBadge = [
-    'superadmin'        => 'bg-purple-100 text-purple-700',
-    'admin_maintenance' => 'bg-blue-100 text-blue-700',
-    'admin_conrod'      => 'bg-orange-100 text-orange-700',
-    'technician'        => 'bg-slate-100 text-slate-600',
-];
 ?>
 <!DOCTYPE html>
 <html lang="id">
 
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>User Management - Maintenance Hub</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Login</title>
     <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;500;600;700&family=DM+Sans:wght@400;500&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
+        * {
+            font-family: 'DM Sans', sans-serif;
+        }
+
+        h1,
+        h2,
+        .brand {
+            font-family: 'Sora', sans-serif;
+        }
+
         body {
-            font-family: 'Plus Jakarta Sans', sans-serif;
-            background-color: #f8fafc;
+            min-height: 100vh;
+            background: #f1f5f9;
+            background-image:
+                radial-gradient(ellipse 80% 60% at 20% 0%, rgba(14, 165, 233, 0.12) 0%, transparent 60%),
+                radial-gradient(ellipse 60% 50% at 80% 100%, rgba(99, 102, 241, 0.10) 0%, transparent 60%);
+        }
+
+        .glass-card {
+            background: rgba(255, 255, 255, 0.04);
+            backdrop-filter: blur(20px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            box-shadow: 0 25px 50px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        }
+
+        .input-field {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.10);
+            color: #f1f5f9;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
+
+        .input-field:focus {
+            outline: none;
+            border-color: #38bdf8;
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+        }
+
+        .input-field::placeholder {
+            color: #475569;
+        }
+
+        .btn-primary {
+            background: linear-gradient(135deg, #0ea5e9, #6366f1);
+            transition: opacity 0.2s, transform 0.15s, box-shadow 0.2s;
+            box-shadow: 0 4px 20px rgba(14, 165, 233, 0.30);
+        }
+
+        .btn-primary:hover {
+            opacity: 0.92;
+            transform: translateY(-1px);
+            box-shadow: 0 8px 28px rgba(14, 165, 233, 0.40);
+        }
+
+        .btn-primary:active {
+            transform: translateY(0);
+        }
+
+        .btn-outline {
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            color: #94a3b8;
+            transition: border-color 0.2s, color 0.2s, background 0.2s;
+        }
+
+        .btn-outline:hover {
+            border-color: rgba(255, 255, 255, 0.25);
+            color: #e2e8f0;
+            background: rgba(255, 255, 255, 0.04);
+        }
+
+        .label-text {
+            color: #94a3b8;
+            font-size: 0.78rem;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            font-weight: 500;
+        }
+
+        .dot-grid {
+            background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+            background-size: 28px 28px;
+        }
+
+        @keyframes fadeUp {
+            from {
+                opacity: 0;
+                transform: translateY(20px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .fade-up {
+            animation: fadeUp 0.5s ease both;
+        }
+
+        .fade-up-2 {
+            animation: fadeUp 0.5s 0.1s ease both;
+        }
+
+        .fade-up-3 {
+            animation: fadeUp 0.5s 0.2s ease both;
+        }
+
+        .divider {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            color: #334155;
+            font-size: 0.75rem;
+        }
+
+        .divider::before,
+        .divider::after {
+            content: '';
+            flex: 1;
+            height: 1px;
+            background: rgba(255, 255, 255, 0.07);
         }
     </style>
 </head>
 
-<body class="min-h-screen text-slate-800">
+<body class="dot-grid flex items-center justify-center min-h-screen px-4 py-6">
+    <a href="index.php" class="fixed top-6 left-6 flex items-center gap-2 text-slate-500 hover:text-blue-600 transition-colors font-semibold text-sm group">
+        <div class="w-8 h-8 rounded-full bg-white shadow-sm border border-slate-200 flex items-center justify-center group-hover:border-blue-200 group-hover:bg-blue-50 transition-all">
+            <i class="fas fa-arrow-left"></i>
+        </div>
+        Back to Hub
+    </a>
 
-    <!-- Topbar -->
-    <header class="bg-white border-b border-slate-200">
-        <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-4">
-            <div class="flex items-center gap-3">
-                <a href="index.php" class="w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-800 hover:text-white text-slate-600 flex items-center justify-center transition">
-                    <i class="fas fa-arrow-left text-sm"></i>
-                </a>
+    <div class="w-full max-w-md">
+
+        <!-- Brand -->
+        <div class="text-center mb-5 fade-up">
+            <div class="inline-flex items-center justify-center w-12 h-12 rounded-2xl mb-3"
+                style="background: linear-gradient(135deg,#0ea5e9,#6366f1); box-shadow:0 8px 24px rgba(14,165,233,0.35)">
+                <svg class="w-6 h-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                </svg>
+            </div>
+            <h1 class="brand text-2xl font-bold F tracking-tight">Maintenance System</h1>
+        </div>
+
+        <!-- Card -->
+        <div class="glass-card rounded-2xl p-7 fade-up-2">
+            <h2 class="brand text-xl font-semibold text-black mb-1">Selamat Datang</h2>
+            <p class="text-slate-500 text-sm mb-4">Masuk ke akun pengguna Anda</p>
+
+            <!-- Alert Sukses (habis daftar akun) -->
+            <?php if (isset($_GET['registered'])): ?>
+                <div class="flex items-start gap-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl px-4 py-3 mb-5 text-sm">
+                    <svg class="w-4 h-4 mt-0.5 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                        <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd" />
+                    </svg>
+                    Akun berhasil dibuat! Silakan login.
+                </div>
+            <?php endif; ?>
+
+            <!-- Alert Error -->
+            <?php if ($error): ?>
+                <div class="flex items-start gap-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-xl px-4 py-3 mb-5 text-sm">
+                    <svg class="w-4 h-4 mt-0.5 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                        <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd" />
+                    </svg>
+                    <?= htmlspecialchars($error) ?>
+                </div>
+            <?php endif; ?>
+
+            <form method="POST" action="" class="space-y-4" novalidate>
+
+                <input type="hidden" name="redirect" value="<?= htmlspecialchars($redirect) ?>">
+
+                <!-- Username / Email -->
                 <div>
-                    <h1 class="text-lg font-extrabold tracking-tight">User Management</h1>
-                    <p class="text-[11px] text-slate-400 font-medium">Maintenance Hub - PT. Yanmar Diesel Indonesia</p>
+                    <label class="label-text block mb-1.5">Username, Email, atau NIK</label>
+                    <input type="text" name="identifier" required
+                        value="<?= htmlspecialchars($_POST['identifier'] ?? '') ?>"
+                        placeholder="contoh: john_doe, john@contoh.com, atau NIK"
+                        class="input-field w-full rounded-xl px-4 py-3 text-sm text-black" />
                 </div>
-            </div>
-            <div class="text-xs text-slate-500 flex items-center gap-2">
-                <i class="fas fa-user-shield"></i>
-                <span class="font-semibold"><?= e($_SESSION['username']) ?></span>
-            </div>
-        </div>
-    </header>
 
-    <main class="max-w-6xl mx-auto px-6 py-8">
-
-        <?php if ($flash): ?>
-            <div class="mb-5 px-4 py-3 rounded-xl text-sm font-medium flex items-center gap-2
-                <?= $flash['type'] === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200' ?>">
-                <i class="fas <?= $flash['type'] === 'success' ? 'fa-circle-check' : 'fa-circle-exclamation' ?>"></i>
-                <?= e($flash['msg']) ?>
-            </div>
-        <?php endif; ?>
-
-        <!-- Toolbar -->
-        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
-            <form method="get" class="flex flex-col sm:flex-row gap-2 flex-1">
-                <div class="relative flex-1 max-w-sm">
-                    <i class="fas fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
-                    <input type="text" name="q" value="<?= e($q) ?>" placeholder="Cari username, nama, atau NIK"
-                        class="w-full pl-9 pr-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-slate-300">
+                <!-- Password -->
+                <div>
+                    <label class="label-text block mb-1.5">Password</label>
+                    <div class="relative">
+                        <input type="password" name="password" id="password" required
+                            placeholder="Masukkan password"
+                            class="input-field w-full rounded-xl px-4 py-3 pr-11 text-sm text-black" />
+                        <button type="button" onclick="togglePass()"
+                            class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 transition">
+                            <svg id="eyeIcon" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                            </svg>
+                        </button>
+                    </div>
                 </div>
-                <select name="role" onchange="this.form.submit()"
-                    class="px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:outline-none">
-                    <option value="">Semua role</option>
-                    <?php foreach (ROLES as $k => $label): ?>
-                        <option value="<?= e($k) ?>" <?= $roleFilter === $k ? 'selected' : '' ?>><?= e($label) ?></option>
-                    <?php endforeach; ?>
-                </select>
-                <button class="px-4 py-2 text-sm font-semibold rounded-xl bg-slate-800 text-white hover:bg-slate-700 transition">Cari</button>
+
+                <button type="submit" class="btn-primary w-full text-white font-semibold py-3 rounded-xl text-sm tracking-wide">
+                    Masuk
+                </button>
             </form>
 
-            <button onclick="openAdd()"
-                class="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-bold rounded-xl text-white transition"
-                style="background:#5f0f40;">
-                <i class="fas fa-user-plus"></i> Tambah User
-            </button>
+            <!-- Register link (langsung di bawah tombol Masuk) -->
+            <p class="text-center text-slate-500 text-sm mt-3 fade-up-3">
+                Belum punya akun?
+                <a href="register_user.php" class="text-sky-400 hover:text-sky-300 font-medium transition">Daftar di sini</a>
+            </p>
+
+            <!-- Divider -->
+            <div class="divider my-4">atau</div>
+
+            <!-- Admin Login Button -->
+            <a href="login_admin.php<?= $requestedRedirect !== '' ? '?redirect=' . urlencode($requestedRedirect) : '' ?>"
+                class="btn-outline flex items-center justify-center gap-2 w-full py-3 rounded-xl text-sm font-medium">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M5.121 17.804A13.937 13.937 0 0112 16c2.5 0 4.847.655 6.879 1.804M15 10a3 3 0 11-6 0 3 3 0 016 0zm6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+                Login sebagai Admin
+            </a>
         </div>
 
-        <!-- Table -->
-        <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div class="overflow-x-auto">
-                <table class="w-full text-sm">
-                    <thead class="bg-slate-50 text-[11px] uppercase tracking-widest text-slate-400">
-                        <tr>
-                            <th class="text-left px-4 py-3 font-bold">Nama</th>
-                            <th class="text-left px-4 py-3 font-bold">Username</th>
-                            <th class="text-left px-4 py-3 font-bold">NIK</th>
-                            <th class="text-left px-4 py-3 font-bold">Role</th>
-                            <th class="text-left px-4 py-3 font-bold">Dibuat</th>
-                            <th class="text-right px-4 py-3 font-bold">Aksi</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-100">
-                        <?php if (!$users): ?>
-                            <tr>
-                                <td colspan="6" class="px-4 py-10 text-center text-slate-400 text-sm">Tidak ada user ditemukan.</td>
-                            </tr>
-                        <?php endif; ?>
-                        <?php foreach ($users as $u): ?>
-                            <tr class="hover:bg-slate-50">
-                                <td class="px-4 py-3 font-semibold"><?= e($u['full_name']) ?></td>
-                                <td class="px-4 py-3 text-slate-600"><?= e($u['username']) ?></td>
-                                <td class="px-4 py-3 text-slate-500"><?= e($u['nik'] ?: '-') ?></td>
-                                <td class="px-4 py-3">
-                                    <span class="px-2.5 py-1 rounded-full text-[11px] font-bold <?= $roleBadge[$u['role']] ?? 'bg-slate-100 text-slate-600' ?>">
-                                        <?= e(ROLES[$u['role']] ?? $u['role']) ?>
-                                    </span>
-                                </td>
-                                <td class="px-4 py-3 text-slate-400 text-xs"><?= e($u['created_at'] ? date('d M Y', strtotime($u['created_at'])) : '-') ?></td>
-                                <td class="px-4 py-3 text-right whitespace-nowrap">
-                                    <button onclick='openEdit(<?= json_encode([
-                                                                    "id" => (int)$u["id"], "username" => $u["username"], "nik" => $u["nik"],
-                                                                    "full_name" => $u["full_name"], "role" => $u["role"]
-                                                                ], JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP) ?>)'
-                                        class="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-800 hover:text-white transition" title="Edit">
-                                        <i class="fas fa-pen text-xs"></i>
-                                    </button>
-                                    <?php if ($u['username'] !== $_SESSION['username']): ?>
-                                        <button onclick='openDelete(<?= (int)$u["id"] ?>, <?= json_encode($u["username"], JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP) ?>)'
-                                            class="w-8 h-8 rounded-lg text-red-500 hover:bg-red-600 hover:text-white transition" title="Hapus">
-                                            <i class="fas fa-trash text-xs"></i>
-                                        </button>
-                                    <?php endif; ?>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
-            <div class="px-4 py-3 border-t border-slate-100 text-xs text-slate-400">
-                Total: <?= count($users) ?> user
-            </div>
-        </div>
-    </main>
-
-    <!-- Modal Add/Edit -->
-    <div id="modalForm" class="hidden fixed inset-0 z-50 bg-slate-900/50 items-center justify-center p-4">
-        <div class="bg-white rounded-2xl w-full max-w-md max-h-[90vh] flex flex-col">
-            <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-                <h2 id="formTitle" class="font-bold text-base">Tambah User</h2>
-                <button onclick="closeModals()" class="text-slate-400 hover:text-slate-700"><i class="fas fa-xmark"></i></button>
-            </div>
-            <form method="post" class="flex flex-col min-h-0">
-                <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
-                <input type="hidden" name="action" id="fAction" value="add">
-                <input type="hidden" name="id" id="fId" value="">
-
-                <div class="px-6 py-4 space-y-3 overflow-y-auto">
-                    <div>
-                        <label class="text-xs font-semibold text-slate-600">Nama Lengkap</label>
-                        <input type="text" name="full_name" id="fName" required
-                            class="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-300">
-                    </div>
-                    <div>
-                        <label class="text-xs font-semibold text-slate-600">Username</label>
-                        <input type="text" name="username" id="fUser" required autocomplete="off"
-                            class="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-300">
-                    </div>
-                    <div>
-                        <label class="text-xs font-semibold text-slate-600">NIK <span class="text-slate-400 font-normal">(opsional, untuk login foreman)</span></label>
-                        <input type="text" name="nik" id="fNik" autocomplete="off"
-                            class="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-300">
-                    </div>
-                    <div>
-                        <label class="text-xs font-semibold text-slate-600">Role</label>
-                        <select name="role" id="fRole" required
-                            class="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-slate-300">
-                            <?php foreach (ROLES as $k => $label): ?>
-                                <option value="<?= e($k) ?>"><?= e($label) ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <div>
-                        <label class="text-xs font-semibold text-slate-600">Password <span id="pwHint" class="text-slate-400 font-normal"></span></label>
-                        <input type="password" name="password" id="fPass" autocomplete="new-password"
-                            class="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-300">
-                    </div>
-                </div>
-
-                <div class="px-6 py-4 border-t border-slate-100 flex justify-end gap-2">
-                    <button type="button" onclick="closeModals()" class="px-4 py-2 text-sm font-semibold rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50">Batal</button>
-                    <button type="submit" class="px-4 py-2 text-sm font-bold rounded-xl text-white" style="background:#5f0f40;">Simpan</button>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <!-- Modal Delete -->
-    <div id="modalDelete" class="hidden fixed inset-0 z-50 bg-slate-900/50 items-center justify-center p-4">
-        <div class="bg-white rounded-2xl w-full max-w-sm p-6">
-            <div class="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mb-4">
-                <i class="fas fa-triangle-exclamation text-lg"></i>
-            </div>
-            <h2 class="font-bold text-base mb-1">Hapus user?</h2>
-            <p class="text-sm text-slate-500 mb-5">User <b id="delName"></b> akan dihapus permanen dan tidak bisa dikembalikan.</p>
-            <form method="post" class="flex justify-end gap-2">
-                <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
-                <input type="hidden" name="action" value="delete">
-                <input type="hidden" name="id" id="delId">
-                <button type="button" onclick="closeModals()" class="px-4 py-2 text-sm font-semibold rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50">Batal</button>
-                <button type="submit" class="px-4 py-2 text-sm font-bold rounded-xl bg-red-600 text-white hover:bg-red-700">Hapus</button>
-            </form>
-        </div>
     </div>
 
     <script>
-        const $ = id => document.getElementById(id);
-
-        function show(id) { $(id).classList.remove('hidden'); $(id).classList.add('flex'); }
-        function closeModals() {
-            ['modalForm', 'modalDelete'].forEach(id => { $(id).classList.add('hidden'); $(id).classList.remove('flex'); });
+        function togglePass() {
+            const input = document.getElementById('password');
+            const icon = document.getElementById('eyeIcon');
+            const isPass = input.type === 'password';
+            input.type = isPass ? 'text' : 'password';
+            icon.innerHTML = isPass ?
+                `<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21"/>` :
+                `<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/>`;
         }
-
-        function openAdd() {
-            $('formTitle').textContent = 'Tambah User';
-            $('fAction').value = 'add';
-            $('fId').value = '';
-            $('fName').value = '';
-            $('fUser').value = '';
-            $('fNik').value = '';
-            $('fRole').value = 'technician';
-            $('fPass').value = '';
-            $('fPass').required = true;
-            $('pwHint').textContent = '(min. 6 karakter)';
-            show('modalForm');
-        }
-
-        function openEdit(u) {
-            $('formTitle').textContent = 'Edit User';
-            $('fAction').value = 'edit';
-            $('fId').value = u.id;
-            $('fName').value = u.full_name;
-            $('fUser').value = u.username;
-            $('fNik').value = u.nik || '';
-            $('fRole').value = u.role;
-            $('fPass').value = '';
-            $('fPass').required = false;
-            $('pwHint').textContent = '(kosongkan jika tidak diganti)';
-            show('modalForm');
-        }
-
-        function openDelete(id, name) {
-            $('delId').value = id;
-            $('delName').textContent = name;
-            show('modalDelete');
-        }
-
-        document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModals(); });
-        ['modalForm', 'modalDelete'].forEach(id => {
-            $(id).addEventListener('click', e => { if (e.target === $(id)) closeModals(); });
-        });
     </script>
-
 </body>
 
 </html>
-<?php
-/*
--- SQL contoh tabel users (jalankan hanya kalau tabelnya belum ada)
-CREATE TABLE IF NOT EXISTS users (
-    id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    username   VARCHAR(50)  NOT NULL UNIQUE,
-    nik        VARCHAR(30)  NULL UNIQUE,
-    full_name  VARCHAR(100) NOT NULL,
-    password   VARCHAR(255) NOT NULL,
-    role       ENUM('superadmin','admin_maintenance','admin_conrod','technician') NOT NULL DEFAULT 'technician',
-    created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-*/

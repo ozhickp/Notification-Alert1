@@ -272,7 +272,7 @@ unset($_SESSION['checksheet_unlocked'], $_SESSION['checksheet_unlocked_at']);
             </div>
 
             <!-- User Management -->
-            <a href="user_management.php"
+            <a href="login_admin.php?redirect=dashboard_admin.php"
                 class="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-300 bg-white text-xs font-bold text-slate-600 hover:bg-slate-800 hover:border-slate-800 hover:text-white transition-all duration-300">
                 <i class="fas fa-users-gear"></i>
                 User Management
