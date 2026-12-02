@@ -175,6 +175,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'detail') {
     // Ambil interval dari checksheet_items via LEFT JOIN
     $stmt = $pdo->prepare("
         SELECT d.id AS detail_id, d.no, d.part, d.standard, d.result, d.note,
+               d.photo_path,
                d.item_id,
                COALESCE(ci.`interval`, 'Daily') AS `interval`
         FROM checksheet_submission_details d
@@ -1063,6 +1064,24 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
             background: #0f172a;
         }
 
+        /* Foto per part di tabel detail */
+        .modal-part-thumb {
+            width: 44px;
+            height: 33px;
+            object-fit: cover;
+            border-radius: 6px;
+            border: 1.5px solid #e2e8f0;
+            cursor: pointer;
+            transition: opacity .15s, border-color .15s;
+            display: inline-block;
+            vertical-align: middle;
+        }
+
+        .modal-part-thumb:hover {
+            opacity: .85;
+            border-color: #e36414;
+        }
+
         /* Large photo lightbox */
         #photo-lightbox {
             display: none;
@@ -1681,6 +1700,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
                             <th>Standard</th>
                             <th class="text-center w-24">Result</th>
                             <th>Note</th>
+                            <th class="text-center w-20">Foto</th>
                         </tr>
                     </thead>
                     <tbody id="modal-tbody"></tbody>
@@ -1692,6 +1712,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
                             <div class="skeleton flex-1 h-4"></div>
                             <div class="skeleton w-24 h-4"></div>
                             <div class="skeleton w-16 h-4"></div>
+                            <div class="skeleton w-10 h-4"></div>
                         </div>
                     <?php endfor; ?>
                 </div>
@@ -1700,7 +1721,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
             <div id="modal-photo-section">
                 <div class="photo-label"><i class="fas fa-camera"></i> Foto Kondisi Mesin</div>
                 <div id="modal-photo-thumb-wrap">
-                    <img id="modal-photo-thumb" src="" alt="Foto Mesin" onclick="openPhotoLightbox()">
+                    <img id="modal-photo-thumb" src="" alt="Foto Mesin" onclick="openPhotoLightbox(this.getAttribute('src'))">
                     <div>
                         <div style="font-size:.7rem;color:#475569;font-weight:600;margin-bottom:4px;">Klik gambar untuk memperbesar</div>
                         <a id="modal-photo-open-btn" href="#" target="_blank">
@@ -2156,7 +2177,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
             tbody.innerHTML = '';
             const resultOptions = ['V', 'X', 'R', 'RO', '-'];
 
-            items.forEach(item => {
+            items.forEach((item, idx) => {
                 const iv = (item.interval || 'Daily').trim();
                 const isWeekly = iv === 'Weekly';
                 const isMonthly = iv === 'Monthly' || iv === 'Montly';
@@ -2190,13 +2211,19 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
                     noteCell = item.note ? `<span style="color:#b45309;font-style:italic;">${esc(item.note)}</span>` : '<span class="text-slate-300">—</span>';
                 }
 
+                // Foto part (hanya ada untuk submission setelah fitur foto per part aktif)
+                const photoCell = item.photo_path ?
+                    `<img class="modal-part-thumb" src="${esc(item.photo_path)}" alt="Foto part ${esc(String(item.no))}" loading="lazy" onclick="openPartPhoto(${idx})" title="Klik untuk memperbesar">` :
+                    '<span class="text-slate-300">—</span>';
+
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
                 <td class="text-center text-slate-400 font-bold text-xs">${item.no}</td>
                 <td class="font-medium text-slate-700">${item.part}${ivBadge}</td>
                 <td class="text-slate-500 text-xs">${item.standard}</td>
                 <td class="text-center">${resultCell}</td>
-                <td class="text-xs">${noteCell}</td>`;
+                <td class="text-xs">${noteCell}</td>
+                <td class="text-center">${photoCell}</td>`;
                 tbody.appendChild(tr);
             });
 
@@ -2279,7 +2306,6 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
                         const thumb = document.getElementById('modal-photo-thumb');
                         const openBtn = document.getElementById('modal-photo-open-btn');
                         thumb.src = photoPath;
-                        document.getElementById('photo-lightbox-img').src = photoPath;
                         openBtn.href = photoPath;
                         document.getElementById('modal-photo-section').style.display = 'block';
                     }
@@ -2384,8 +2410,14 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'completion_rate') {
             }
         }
 
-        function openPhotoLightbox() {
+        function openPhotoLightbox(src) {
+            if (src) document.getElementById('photo-lightbox-img').src = src;
             document.getElementById('photo-lightbox').classList.add('open');
+        }
+
+        function openPartPhoto(idx) {
+            const it = currentItems[idx];
+            if (it && it.photo_path) openPhotoLightbox(it.photo_path);
         }
 
         function closePhotoLightbox() {

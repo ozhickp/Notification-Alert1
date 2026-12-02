@@ -55,6 +55,60 @@ function resolveCategoryKey(string $machineType, string $dept, string $line, str
     return null;
 }
 
+// ─── Helper: simpan gambar dengan kompresi (JPEG, resize bila perlu) ─────────
+// Browser sudah mengompres sebelum upload; fungsi ini jaring pengaman di server
+// supaya foto besar (mis. dari klien lama / request manual) tidak membebani storage.
+function storeCompressedImage(string $binary, string $destDir, string $prefix, int $maxDim, int $quality, int $keepBelowBytes): string
+{
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime  = $finfo->buffer($binary);
+    $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
+    if (!isset($allowed[$mime])) {
+        throw new RuntimeException('Format foto tidak valid (hanya JPEG/PNG/WebP).');
+    }
+    $info = @getimagesizefromstring($binary);
+    if (!$info) {
+        throw new RuntimeException('File foto rusak atau tidak dapat dibaca.');
+    }
+    [$w, $h] = $info;
+    $base = $prefix . date('Ymd_His') . '_' . bin2hex(random_bytes(4));
+
+    $canReencode = function_exists('imagecreatefromstring') && function_exists('imagejpeg');
+    $needsWork   = max($w, $h) > $maxDim || strlen($binary) > $keepBelowBytes || $mime !== 'image/jpeg';
+
+    if ($canReencode && $needsWork) {
+        $srcImg = @imagecreatefromstring($binary);
+        if ($srcImg) {
+            $scale = min(1, $maxDim / max($w, $h));
+            $nw = max(1, (int)round($w * $scale));
+            $nh = max(1, (int)round($h * $scale));
+            $dst = imagecreatetruecolor($nw, $nh);
+            imagefill($dst, 0, 0, imagecolorallocate($dst, 255, 255, 255)); // latar putih utk PNG transparan
+            imagecopyresampled($dst, $srcImg, 0, 0, 0, 0, $nw, $nh, $w, $h);
+            $path = $destDir . $base . '.jpg';
+            $ok = imagejpeg($dst, $path, $quality);
+            imagedestroy($srcImg);
+            imagedestroy($dst);
+            if ($ok) return $base . '.jpg';
+        }
+    }
+
+    // Fallback (GD tidak tersedia): simpan apa adanya
+    $filename = $base . '.' . $allowed[$mime];
+    if (file_put_contents($destDir . $filename, $binary) === false) {
+        throw new RuntimeException('Gagal menyimpan foto ke server.');
+    }
+    return $filename;
+}
+
+// Decode data URL (data:image/jpeg;base64,....) → binary, atau null jika tidak valid
+function decodeImageDataUrl(string $s): ?string
+{
+    if (!preg_match('#^data:image/(?:jpeg|png|webp);base64,#', $s)) return null;
+    $bin = base64_decode(substr($s, strpos($s, ',') + 1), true);
+    return ($bin === false || $bin === '') ? null : $bin;
+}
+
 // ─── AJAX Handlers ────────────────────────────────────────────────────────────
 if (isset($_GET['ajax'])) {
     header('Content-Type: application/json');
@@ -318,6 +372,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
     }
     if (!is_array($items)) $items = [];
 
+    // ─── Validasi foto per "Part to be Checked" ───────────────────────────────
+    // Setiap item yang diisi hari ini (bukan auto-V weekly/monthly) wajib punya foto.
+    // Foto part dikirim sebagai data URL (field item_photo_<item_id>), bukan file upload,
+    // karena PHP membatasi max_file_uploads (default 20) per request.
+    $partPhotoBin = []; // index item => binary
+    foreach ($items as $i => $item) {
+        if (!empty($item['auto'])) continue;
+        $pid = $item['id'] ?? null;
+        $raw = ($pid !== null) ? (string)($_POST['item_photo_' . $pid] ?? '') : '';
+        $bin = $raw !== '' ? decodeImageDataUrl($raw) : null;
+        if ($bin === null) {
+            $no = $item['no'] ?? ($i + 1);
+            echo json_encode(['success' => false, 'message' => "Foto untuk part No. {$no} wajib dilampirkan."]);
+            exit;
+        }
+        $partPhotoBin[$i] = $bin;
+    }
+
     // ─── Cek duplikasi server-side ────────────────────────────────────────────
     $stmtDup = $pdo->prepare(
         "SELECT COUNT(*) FROM checksheet_submissions
@@ -338,15 +410,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
     if (!is_dir($uploadDir)) {
         mkdir($uploadDir, 0755, true);
     }
-    $ext      = $mime === 'image/png' ? 'png' : ($mime === 'image/webp' ? 'webp' : 'jpg');
-    $filename = 'cs_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.' . $ext;
-    $destPath = $uploadDir . $filename;
+    $savedFiles = []; // untuk cleanup bila ada yang gagal
+    $cleanup = function () use (&$savedFiles) {
+        foreach ($savedFiles as $f) {
+            if (is_file($f)) unlink($f);
+        }
+    };
 
-    if (!move_uploaded_file($_FILES['photo']['tmp_name'], $destPath)) {
-        echo json_encode(['success' => false, 'message' => 'Gagal menyimpan foto ke server.']);
+    try {
+        // Foto mesin: maks 800px, JPEG q72
+        $machineBin = file_get_contents($_FILES['photo']['tmp_name']);
+        $fn = storeCompressedImage($machineBin, $uploadDir, 'cs_', 800, 72, 120 * 1024);
+        $savedFiles[] = $uploadDir . $fn;
+        $photoPath = 'uploads/checksheet/' . $fn;
+
+        // Foto tiap part: maks 560px, JPEG q70
+        $partPhotoPaths = []; // index item => path relatif
+        foreach ($partPhotoBin as $i => $bin) {
+            $pfn = storeCompressedImage($bin, $uploadDir, 'csp_', 560, 70, 60 * 1024);
+            $savedFiles[] = $uploadDir . $pfn;
+            $partPhotoPaths[$i] = 'uploads/checksheet/' . $pfn;
+        }
+    } catch (\Throwable $e) {
+        $cleanup();
+        echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         exit;
     }
-    $photoPath = 'uploads/checksheet/' . $filename;
 
     $categoryKey = resolveCategoryKey($machineType, $dept, $line) ?? '';
 
@@ -363,10 +452,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
 
         $stmtDetail = $pdo->prepare(
             "INSERT INTO checksheet_submission_details
-             (submission_id, item_id, no, part, standard, result, note)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
+             (submission_id, item_id, no, part, standard, result, note, photo_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         );
-        foreach ($items as $item) {
+        foreach ($items as $i => $item) {
             $stmtDetail->execute([
                 $submissionId,
                 $item['id']       ?? null,
@@ -375,15 +464,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                 $item['standard'] ?? '',
                 $item['result']   ?? '-',
                 $item['note']     ?? null,
+                $partPhotoPaths[$i] ?? null,
             ]);
         }
 
         $pdo->commit();
         echo json_encode(['success' => true, 'message' => 'Check sheet berhasil disimpan.']);
     } catch (\Exception $e) {
-        $pdo->rollBack();
-        // Hapus foto karena transaksi DB gagal
-        if (file_exists($destPath)) unlink($destPath);
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        // Hapus semua foto (mesin + part) karena transaksi DB gagal
+        $cleanup();
         echo json_encode(['success' => false, 'message' => 'Gagal menyimpan: ' . $e->getMessage()]);
     }
     exit;
@@ -1031,6 +1121,70 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             font-size: .7rem;
         }
 
+        /* ── Foto per Part (kolom di tabel checklist) ── */
+        .part-photo-cell {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            min-width: 84px;
+        }
+
+        .part-photo-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 9px;
+            border-radius: 7px;
+            background: #fff7ed;
+            border: 1.5px dashed #fb923c;
+            color: #c2410c;
+            font-size: .68rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all .15s;
+            white-space: nowrap;
+        }
+
+        .part-photo-btn:hover {
+            background: #ffedd5;
+            border-color: #e36414;
+        }
+
+        .part-photo-thumb {
+            width: 40px;
+            height: 30px;
+            object-fit: cover;
+            border-radius: 5px;
+            border: 1.5px solid #86efac;
+            cursor: pointer;
+            transition: opacity .15s;
+        }
+
+        .part-photo-thumb:hover {
+            opacity: .8;
+        }
+
+        .part-photo-retake {
+            width: 24px;
+            height: 24px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 6px;
+            background: transparent;
+            border: 1.5px solid #e2e8f0;
+            color: #64748b;
+            font-size: .6rem;
+            cursor: pointer;
+            transition: all .15s;
+        }
+
+        .part-photo-retake:hover {
+            border-color: #e36414;
+            color: #e36414;
+        }
+
         /* ── Foto Strip (inline di bawah tabel) ── */
         #foto-section {
             border-top: 1px solid #e2e8f0;
@@ -1599,6 +1753,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                                         <th>Action</th>
                                         <th class="text-center">Interval</th>
                                         <th class="text-center w-28">Result</th>
+                                        <th class="text-center">Photo <span style="color:#fb923c;">*</span></th>
                                     </tr>
                                 </thead>
                                 <tbody id="check-tbody"></tbody>
@@ -1639,6 +1794,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                                             <div class="skeleton w-20 h-5"></div>
                                             <div class="skeleton w-16 h-5"></div>
                                             <div class="skeleton w-20 h-5"></div>
+                                            <div class="skeleton w-16 h-5"></div>
                                         </div>
                                     <?php endfor; ?>
                                 </div>
@@ -1670,7 +1826,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                         <div class="border-t border-slate-100 px-5 py-3 flex items-center justify-between gap-3 bg-slate-50/60 rounded-b-2xl flex-shrink-0">
                             <div class="text-xs text-slate-400 font-medium">
                                 <i class="fas fa-circle-info mr-1"></i>
-                                Pastikan semua item dicek &amp; foto mesin sudah diambil
+                                Pastikan semua item dicek, foto tiap part &amp; foto mesin sudah diambil
                             </div>
                             <div class="flex items-center gap-2.5">
                                 <button onclick="resetForm()"
@@ -1693,7 +1849,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
         <div id="camera-modal-box">
             <div id="camera-modal-header">
                 <div class="modal-title">
-                    <i class="fas fa-camera"></i> Take Machine Photo
+                    <i class="fas fa-camera"></i> <span id="camera-modal-title">Take Machine Photo</span>
                 </div>
                 <button id="btn-modal-close" type="button" onclick="closeCameraModal()">
                     <i class="fas fa-times"></i>
@@ -1751,8 +1907,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
         const BASE = window.location.pathname;
         let currentItems = [];
         let isMachineDropdownActive = false; // Flag kontrol internal
-        let capturedPhotoBlob = null; // Blob foto hasil capture dari kamera
+        let capturedPhotoBlob = null; // Blob foto mesin hasil capture dari kamera
+        let machinePhotoUrl = null; // Object URL foto mesin
         let cameraStream = null; // MediaStream aktif
+        let cameraTarget = 'machine'; // 'machine' atau index item (foto "Part to be Checked")
+        let partPhotos = {}; // index item => { blob, url }
+
+        // Preset kompresi foto — kecil tapi tetap jernih.
+        // Foto di-resize ke sisi terpanjang maxDim, lalu JPEG-quality diturunkan bertahap
+        // sampai ukuran <= maxBytes (atau mentok di quality minimum).
+        const PHOTO_PRESETS = {
+            machine: {
+                maxDim: 800,
+                quality: 0.72,
+                minQuality: 0.5,
+                maxBytes: 90 * 1024
+            },
+            part: {
+                maxDim: 560,
+                quality: 0.70,
+                minQuality: 0.5,
+                maxBytes: 45 * 1024
+            }
+        };
+
+        function compressSourceToBlob(source, sw, sh, preset) {
+            return new Promise(resolve => {
+                const scale = Math.min(1, preset.maxDim / Math.max(sw, sh));
+                const w = Math.max(1, Math.round(sw * scale));
+                const h = Math.max(1, Math.round(sh * scale));
+                const out = document.createElement('canvas');
+                out.width = w;
+                out.height = h;
+                const ctx = out.getContext('2d');
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(source, 0, 0, w, h); // digambar sinkron → stream kamera boleh langsung dihentikan
+                let q = preset.quality;
+                const attempt = () => out.toBlob(blob => {
+                    if (blob && blob.size > preset.maxBytes && q > preset.minQuality) {
+                        q = Math.max(preset.minQuality, q - 0.06);
+                        attempt();
+                    } else {
+                        resolve(blob);
+                    }
+                }, 'image/jpeg', q);
+                attempt();
+            });
+        }
+
+        function blobToDataURL(blob) {
+            return new Promise((resolve, reject) => {
+                const r = new FileReader();
+                r.onload = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+                r.readAsDataURL(blob);
+            });
+        }
 
         // ── Sidebar ───────────────────────────────────────────────────────────────
         function toggleSidebar() {
@@ -1999,6 +2210,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             const empty = document.getElementById('empty-state');
             const catBadge = document.getElementById('category-badge');
             tbody.innerHTML = '';
+            clearPartPhotos();
             currentItems = items;
 
             if (!items || items.length === 0) {
@@ -2105,6 +2317,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                         </div>`;
                 }
 
+                // Item auto-V (weekly/monthly belum jatuh tempo) tidak dicek hari ini → tanpa foto
+                const photoCell = item._autoResult ?
+                    `<span class="text-slate-300 text-xs" title="Tidak dicek hari ini">—</span>` :
+                    `<div class="part-photo-cell" data-photo-idx="${idx}">
+                        <button type="button" class="part-photo-btn" onclick="openCameraModal(${idx})"><i class="fas fa-camera"></i> Foto</button>
+                    </div>`;
+
                 tr.innerHTML = `
                 <td class="text-center text-slate-400 font-bold text-xs">${item.no}</td>
                 <td class="font-semibold text-slate-700">${esc(item.part)}</td>
@@ -2112,7 +2331,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                 <td class="text-slate-500">${esc(item.method)}</td>
                 <td class="text-slate-500">${esc(item.action)}</td>
                 <td class="text-center">${intervalBadge}</td>
-                <td class="text-center">${resultCell}</td>`;
+                <td class="text-center">${resultCell}</td>
+                <td class="text-center">${photoCell}</td>`;
                 tbody.appendChild(tr);
             });
 
@@ -2216,6 +2436,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             }
 
             const allFilled = hiddens.every(h => h.value !== '-');
+            // Setiap part yang dicek hari ini wajib punya foto
+            const allPartPhotos = currentItems.every((it, idx) => it._autoResult || !!partPhotos[idx]);
             const allNotesFilled = hiddens.every(h => {
                 if (h.value === '-' || h.value === 'V') return true;
                 const noteEl = h.closest('.result-cell-wrap')?.querySelector('.note-input');
@@ -2228,7 +2450,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                 return;
             }
 
-            setSubmitEnabled(allFilled && allNotesFilled && fotoReady);
+            setSubmitEnabled(allFilled && allNotesFilled && allPartPhotos && fotoReady);
         }
 
         function setSubmitEnabled(enabled) {
@@ -2285,6 +2507,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                     standard: item.standard,
                     result: result,
                     note: note,
+                    auto: !!item._autoResult,
                 };
             });
 
@@ -2303,13 +2526,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             fd.append('checker', checker);
             fd.append('items', JSON.stringify(itemsPayload));
             fd.append('compressor_status', document.getElementById('inp-compressor-status')?.value || '');
-            // Kirim foto bersamaan dengan submit — seperti form_maintenance.php
+            // Foto mesin (sudah dikompres di browser) dikirim sebagai file
             fd.append('photo', capturedPhotoBlob, 'checksheet_photo.jpg');
 
-            fetch(BASE, {
+            // Foto tiap part dikirim sebagai data URL (tidak kena batas max_file_uploads PHP)
+            const photoJobs = [];
+            currentItems.forEach((item, idx) => {
+                if (item._autoResult || !partPhotos[idx]) return;
+                photoJobs.push(
+                    blobToDataURL(partPhotos[idx].blob).then(dataUrl => fd.append('item_photo_' + item.id, dataUrl))
+                );
+            });
+
+            Promise.all(photoJobs)
+                .then(() => fetch(BASE, {
                     method: 'POST',
                     body: fd
-                })
+                }))
                 .then(r => r.json())
                 .then(res => {
                     if (res.success) {
@@ -2394,6 +2627,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             document.getElementById('empty-state').style.display = 'none';
             document.getElementById('duplicate-warning').style.display = 'none';
             document.getElementById('check-tbody').innerHTML = '';
+            clearPartPhotos();
             document.getElementById('row-count').textContent = 'Kompressor OFF — submit langsung';
             document.getElementById('category-badge').classList.add('hidden');
             document.getElementById('foto-section').style.display = 'block';
@@ -2457,6 +2691,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             const offBanner = document.getElementById('kompressor-off-banner');
             if (offBanner) offBanner.style.display = 'none';
             document.getElementById('check-tbody').innerHTML = '';
+            clearPartPhotos();
             document.getElementById('row-count').textContent = '';
             document.getElementById('category-badge').classList.add('hidden');
             document.getElementById('foto-section').style.display = 'none';
@@ -2479,32 +2714,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
         }
 
         // ── Kamera & Foto (Modal) ─────────────────────────────────────────────────
-        function openCameraModal() {
+        // Modal kamera dipakai bersama: target 'machine' (foto kondisi mesin)
+        // atau index item (foto "Part to be Checked").
+        function getTargetPhoto(target) {
+            if (target === 'machine') {
+                return capturedPhotoBlob ? {
+                    blob: capturedPhotoBlob,
+                    url: machinePhotoUrl
+                } : null;
+            }
+            return partPhotos[target] || null;
+        }
+
+        // view: 'live' (kamera aktif) | 'result' (ada foto) | 'empty' (belum ada foto)
+        function setModalView(view) {
+            const show = (id, on, disp = 'block') => document.getElementById(id).style.display = on ? disp : 'none';
+            show('foto-empty-box', view === 'empty', 'flex');
+            show('camera-preview-wrap', view === 'live');
+            show('photo-result-wrap', view === 'result');
+            show('btn-capture', view === 'live', 'flex');
+            show('btn-cancel-camera', view === 'live', 'flex');
+            show('btn-use-photo', view === 'result', 'flex');
+        }
+
+        function openCameraModal(target = 'machine') {
+            cameraTarget = target;
+            const titleEl = document.getElementById('camera-modal-title');
+            if (target === 'machine') {
+                titleEl.textContent = 'Take Machine Photo';
+            } else {
+                const it = currentItems[target];
+                titleEl.textContent = it ? `Foto Part No. ${it.no} — ${it.part}` : 'Foto Part';
+            }
+            document.getElementById('camera-overlay-hint').textContent = target === 'machine' ?
+                'Arahkan ke mesin lalu tekan Ambil Foto' :
+                'Arah ke part lalu tekan Ambil Foto';
+            const existing = getTargetPhoto(target);
+            document.getElementById('photo-preview').src = existing ? existing.url : '';
+            setModalView(existing ? 'result' : 'empty');
             document.getElementById('camera-modal').classList.add('open');
             openCamera();
         }
 
         function closeCameraModal() {
-            // Hentikan stream jika masih aktif
             stopCameraStream();
             document.getElementById('camera-modal').classList.remove('open');
-            // Kembalikan state modal ke sesuai kondisi (ada foto / tidak)
-            if (capturedPhotoBlob) {
-                document.getElementById('foto-empty-box').style.display = 'none';
-                document.getElementById('camera-preview-wrap').style.display = 'none';
-                document.getElementById('photo-result-wrap').style.display = 'block';
-                document.getElementById('btn-capture').style.display = 'none';
-                document.getElementById('btn-cancel-camera').style.display = 'none';
-                document.getElementById('btn-use-photo').style.display = 'none';
-                document.getElementById('btn-open-camera').innerHTML = '<i class="fas fa-redo"></i> Retake Photo';
-            } else {
-                document.getElementById('foto-empty-box').style.display = 'flex';
-                document.getElementById('camera-preview-wrap').style.display = 'none';
-                document.getElementById('photo-result-wrap').style.display = 'none';
-                document.getElementById('btn-capture').style.display = 'none';
-                document.getElementById('btn-cancel-camera').style.display = 'none';
-                document.getElementById('btn-use-photo').style.display = 'none';
-            }
+            const existing = getTargetPhoto(cameraTarget);
+            setModalView(existing ? 'result' : 'empty');
+            document.getElementById('btn-use-photo').style.display = 'none';
         }
 
         function openCamera() {
@@ -2529,15 +2786,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             navigator.mediaDevices.getUserMedia(constraints)
                 .then(stream => {
                     cameraStream = stream;
-                    const video = document.getElementById('camera-video');
-                    video.srcObject = stream;
-                    document.getElementById('foto-empty-box').style.display = 'none';
-                    document.getElementById('photo-result-wrap').style.display = 'none';
-                    document.getElementById('camera-preview-wrap').style.display = 'block';
-                    document.getElementById('btn-capture').style.display = 'flex';
-                    document.getElementById('btn-cancel-camera').style.display = 'flex';
-                    document.getElementById('btn-use-photo').style.display = 'none';
-                    document.getElementById('btn-open-camera').style.display = 'none';
+                    document.getElementById('camera-video').srcObject = stream;
+                    setModalView('live');
                 })
                 .catch(err => {
                     console.error('Camera error:', err);
@@ -2546,81 +2796,99 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
         }
 
         function capturePhoto() {
+            if (!cameraStream) return; // cegah double-tap
             const video = document.getElementById('camera-video');
-            const canvas = document.getElementById('photo-canvas');
-            canvas.width = video.videoWidth || 1280;
-            canvas.height = video.videoHeight || 960;
-            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            const target = cameraTarget;
+            const preset = target === 'machine' ? PHOTO_PRESETS.machine : PHOTO_PRESETS.part;
+            const sw = video.videoWidth || 1280;
+            const sh = video.videoHeight || 960;
+
+            // Resize + kompres langsung dari frame video (bukan dari canvas ukuran penuh)
+            const job = compressSourceToBlob(video, sw, sh, preset);
             stopCameraStream();
 
-            canvas.toBlob(blob => {
-                capturedPhotoBlob = blob;
+            job.then(blob => {
+                if (!blob) {
+                    showToast('Gagal memproses foto. Coba ambil ulang.', 'error');
+                    setModalView(getTargetPhoto(target) ? 'result' : 'empty');
+                    return;
+                }
                 const url = URL.createObjectURL(blob);
 
-                // Update gambar di modal
-                const preview = document.getElementById('photo-preview');
-                preview.src = url;
+                if (target === 'machine') {
+                    if (machinePhotoUrl) URL.revokeObjectURL(machinePhotoUrl);
+                    capturedPhotoBlob = blob;
+                    machinePhotoUrl = url;
+                    refreshMachineStrip();
+                } else {
+                    if (partPhotos[target]) URL.revokeObjectURL(partPhotos[target].url);
+                    partPhotos[target] = {
+                        blob,
+                        url
+                    };
+                    updatePartPhotoCell(target);
+                }
 
-                // Update thumbnail di strip
-                const thumb = document.getElementById('foto-thumb');
-                thumb.src = url;
-
-                // Update large preview
-                document.getElementById('photo-preview-large').src = url;
-
-                document.getElementById('camera-preview-wrap').style.display = 'none';
-                document.getElementById('photo-result-wrap').style.display = 'block';
-                document.getElementById('btn-capture').style.display = 'none';
-                document.getElementById('btn-cancel-camera').style.display = 'none';
-                document.getElementById('btn-use-photo').style.display = 'flex';
-                document.getElementById('btn-open-camera').style.display = 'inline-flex';
-                document.getElementById('btn-open-camera').innerHTML = '<i class="fas fa-redo"></i> Retake Photo';
-
-                // Tampilkan thumbnail di strip
-                document.getElementById('foto-thumb-wrap').style.display = 'flex';
-
-                // Update badge
-                const statusBadge = document.getElementById('foto-status-badge');
-                statusBadge.className = 'foto-status-badge ok';
-                statusBadge.innerHTML = '<i class="fas fa-check-circle"></i> Photo ready';
-
+                document.getElementById('photo-preview').src = url;
+                setModalView('result');
                 checkAllResultsFilled();
-            }, 'image/jpeg', 0.88);
+            });
         }
 
         function cancelCamera() {
             stopCameraStream();
-            document.getElementById('camera-preview-wrap').style.display = 'none';
-            document.getElementById('btn-capture').style.display = 'none';
-            document.getElementById('btn-cancel-camera').style.display = 'none';
-            if (capturedPhotoBlob) {
-                document.getElementById('photo-result-wrap').style.display = 'block';
-                document.getElementById('btn-use-photo').style.display = 'flex';
-            } else {
-                document.getElementById('foto-empty-box').style.display = 'flex';
-                document.getElementById('btn-use-photo').style.display = 'none';
-            }
-            document.getElementById('btn-open-camera').style.display = 'inline-flex';
+            setModalView(getTargetPhoto(cameraTarget) ? 'result' : 'empty');
         }
 
         function deleteCapturedPhoto() {
-            capturedPhotoBlob = null;
-            const preview = document.getElementById('photo-preview');
-            if (preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
-            preview.src = '';
-            document.getElementById('photo-result-wrap').style.display = 'none';
-            document.getElementById('foto-empty-box').style.display = 'flex';
-            document.getElementById('btn-use-photo').style.display = 'none';
-            document.getElementById('btn-open-camera').style.display = 'inline-flex';
-            document.getElementById('btn-open-camera').innerHTML = '<i class="fas fa-camera"></i> Open Camera';
-            // Sembunyikan thumbnail
-            document.getElementById('foto-thumb-wrap').style.display = 'none';
-            document.getElementById('foto-thumb').src = '';
-            // Update badge
-            const statusBadge = document.getElementById('foto-status-badge');
-            statusBadge.className = 'foto-status-badge required';
-            statusBadge.innerHTML = '<i class="fas fa-exclamation-circle"></i> Photo required';
+            const target = cameraTarget;
+            if (target === 'machine') {
+                if (machinePhotoUrl) URL.revokeObjectURL(machinePhotoUrl);
+                capturedPhotoBlob = null;
+                machinePhotoUrl = null;
+                refreshMachineStrip();
+            } else {
+                if (partPhotos[target]) URL.revokeObjectURL(partPhotos[target].url);
+                delete partPhotos[target];
+                updatePartPhotoCell(target);
+            }
+            document.getElementById('photo-preview').src = '';
+            setModalView('empty');
             checkAllResultsFilled();
+        }
+
+        // Sinkronkan strip foto mesin (tombol, thumbnail, badge) dengan state saat ini
+        function refreshMachineStrip() {
+            const has = capturedPhotoBlob !== null;
+            const btn = document.getElementById('btn-open-camera');
+            btn.style.display = 'inline-flex';
+            btn.innerHTML = has ? '<i class="fas fa-redo"></i> Retake Photo' : '<i class="fas fa-camera"></i> Open Camera';
+            document.getElementById('foto-thumb-wrap').style.display = has ? 'flex' : 'none';
+            document.getElementById('foto-thumb').src = has ? machinePhotoUrl : '';
+            const badge = document.getElementById('foto-status-badge');
+            badge.className = 'foto-status-badge ' + (has ? 'ok' : 'required');
+            badge.innerHTML = has ?
+                '<i class="fas fa-check-circle"></i> Photo ready' :
+                '<i class="fas fa-exclamation-circle"></i> Photo required';
+        }
+
+        // Render ulang sel foto pada baris item tertentu
+        function updatePartPhotoCell(idx) {
+            const cell = document.querySelector(`.part-photo-cell[data-photo-idx="${idx}"]`);
+            if (!cell) return;
+            const p = partPhotos[idx];
+            if (p) {
+                cell.innerHTML = `
+                    <img class="part-photo-thumb" src="${p.url}" alt="foto part" onclick="openPhotoPreviewModal(${idx})" title="Klik untuk lihat foto">
+                    <button type="button" class="part-photo-retake" onclick="openCameraModal(${idx})" title="Foto ulang"><i class="fas fa-redo"></i></button>`;
+            } else {
+                cell.innerHTML = `<button type="button" class="part-photo-btn" onclick="openCameraModal(${idx})"><i class="fas fa-camera"></i> Foto</button>`;
+            }
+        }
+
+        function clearPartPhotos() {
+            Object.values(partPhotos).forEach(p => URL.revokeObjectURL(p.url));
+            partPhotos = {};
         }
 
         function stopCameraStream() {
@@ -2634,29 +2902,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
 
         function resetPhotoState() {
             stopCameraStream();
+            if (machinePhotoUrl) URL.revokeObjectURL(machinePhotoUrl);
             capturedPhotoBlob = null;
-            const preview = document.getElementById('photo-preview');
-            if (preview.src && preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
-            preview.src = '';
-            document.getElementById('photo-result-wrap').style.display = 'none';
-            document.getElementById('camera-preview-wrap').style.display = 'none';
-            document.getElementById('foto-empty-box').style.display = 'flex';
-            document.getElementById('btn-capture').style.display = 'none';
-            document.getElementById('btn-cancel-camera').style.display = 'none';
-            document.getElementById('btn-use-photo').style.display = 'none';
-            document.getElementById('btn-open-camera').style.display = 'inline-flex';
-            document.getElementById('btn-open-camera').innerHTML = '<i class="fas fa-camera"></i> Open Camera';
-            document.getElementById('foto-thumb-wrap').style.display = 'none';
-            document.getElementById('foto-thumb').src = '';
-            const statusBadge = document.getElementById('foto-status-badge');
-            statusBadge.className = 'foto-status-badge required';
-            statusBadge.innerHTML = '<i class="fas fa-exclamation-circle"></i> Photo required';
-            // Tutup modal jika terbuka
+            machinePhotoUrl = null;
+            clearPartPhotos();
+            document.getElementById('photo-preview').src = '';
+            setModalView('empty');
+            refreshMachineStrip();
             document.getElementById('camera-modal').classList.remove('open');
         }
 
-        function openPhotoPreviewModal() {
-            if (!capturedPhotoBlob) return;
+        function openPhotoPreviewModal(target = 'machine') {
+            const p = getTargetPhoto(target);
+            if (!p) return;
+            document.getElementById('photo-preview-large').src = p.url;
             document.getElementById('photo-preview-modal').style.display = 'flex';
         }
 
