@@ -101,6 +101,13 @@ function storeCompressedImage(string $binary, string $destDir, string $prefix, i
     return $filename;
 }
 
+// Item wajib foto hanya jika kolom "standard" berisi angka (mis. "5 kgf/cm", "2.0 Bar", "≤ 90").
+// Item tanpa angka (Normal, Clean, Upper Level, On, dll) cukup dicek tanpa foto.
+function standardNeedsPhoto(?string $standard): bool
+{
+    return $standard !== null && preg_match('/\d/', $standard) === 1;
+}
+
 // Decode data URL (data:image/jpeg;base64,....) → binary, atau null jika tidak valid
 function decodeImageDataUrl(string $s): ?string
 {
@@ -373,13 +380,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
     if (!is_array($items)) $items = [];
 
     // ─── Validasi foto per "Part to be Checked" ───────────────────────────────
-    // Setiap item yang diisi hari ini (bukan auto-V weekly/monthly) wajib punya foto.
+    // Hanya item yang diisi hari ini (bukan auto-V weekly/monthly) DAN standard-nya
+    // berisi angka yang wajib punya foto. Standard diambil dari master checksheet_items
+    // (bukan dari data kiriman browser) supaya aturan tidak bisa dilewati.
     // Foto part dikirim sebagai data URL (field item_photo_<item_id>), bukan file upload,
     // karena PHP membatasi max_file_uploads (default 20) per request.
+    $masterStandard = []; // item_id => standard
+    $itemIds = array_values(array_unique(array_filter(array_map(
+        fn($it) => isset($it['id']) ? (int)$it['id'] : 0,
+        $items
+    ))));
+    if ($itemIds) {
+        $ph = implode(',', array_fill(0, count($itemIds), '?'));
+        $stmtStd = $pdo->prepare("SELECT id, standard FROM checksheet_items WHERE id IN ($ph)");
+        $stmtStd->execute($itemIds);
+        foreach ($stmtStd->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $masterStandard[(int)$r['id']] = $r['standard'];
+        }
+    }
+
     $partPhotoBin = []; // index item => binary
     foreach ($items as $i => $item) {
         if (!empty($item['auto'])) continue;
         $pid = $item['id'] ?? null;
+        $std = ($pid !== null && isset($masterStandard[(int)$pid]))
+            ? $masterStandard[(int)$pid]
+            : ($item['standard'] ?? '');
+        if (!standardNeedsPhoto($std)) continue; // tanpa angka → tidak perlu foto
         $raw = ($pid !== null) ? (string)($_POST['item_photo_' . $pid] ?? '') : '';
         $bin = $raw !== '' ? decodeImageDataUrl($raw) : null;
         if ($bin === null) {
@@ -418,16 +445,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
     };
 
     try {
-        // Foto mesin: maks 800px, JPEG q72
+        // Foto mesin: maks 720px, JPEG q68 (cukup untuk melihat kondisi mesin)
         $machineBin = file_get_contents($_FILES['photo']['tmp_name']);
-        $fn = storeCompressedImage($machineBin, $uploadDir, 'cs_', 800, 72, 120 * 1024);
+        $fn = storeCompressedImage($machineBin, $uploadDir, 'cs_', 720, 68, 80 * 1024);
         $savedFiles[] = $uploadDir . $fn;
         $photoPath = 'uploads/checksheet/' . $fn;
 
-        // Foto tiap part: maks 560px, JPEG q70
+        // Foto part (gauge/angka): maks 640px, JPEG q70 — angka di gauge tetap terbaca
         $partPhotoPaths = []; // index item => path relatif
         foreach ($partPhotoBin as $i => $bin) {
-            $pfn = storeCompressedImage($bin, $uploadDir, 'csp_', 560, 70, 60 * 1024);
+            $pfn = storeCompressedImage($bin, $uploadDir, 'csp_', 640, 70, 60 * 1024);
             $savedFiles[] = $uploadDir . $pfn;
             $partPhotoPaths[$i] = 'uploads/checksheet/' . $pfn;
         }
@@ -1753,7 +1780,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                                         <th>Action</th>
                                         <th class="text-center">Interval</th>
                                         <th class="text-center w-28">Result</th>
-                                        <th class="text-center">Photo <span style="color:#fb923c;">*</span></th>
+                                        <th class="text-center" title="Wajib hanya untuk item yang standard-nya berisi angka">Photo <span style="color:#fb923c;">*</span></th>
                                     </tr>
                                 </thead>
                                 <tbody id="check-tbody"></tbody>
@@ -1826,7 +1853,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                         <div class="border-t border-slate-100 px-5 py-3 flex items-center justify-between gap-3 bg-slate-50/60 rounded-b-2xl flex-shrink-0">
                             <div class="text-xs text-slate-400 font-medium">
                                 <i class="fas fa-circle-info mr-1"></i>
-                                Pastikan semua item dicek, foto tiap part &amp; foto mesin sudah diambil
+                                Pastikan semua item dicek, foto part ber-angka &amp; foto mesin sudah diambil
                             </div>
                             <div class="flex items-center gap-2.5">
                                 <button onclick="resetForm()"
@@ -1917,19 +1944,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
         // Foto di-resize ke sisi terpanjang maxDim, lalu JPEG-quality diturunkan bertahap
         // sampai ukuran <= maxBytes (atau mentok di quality minimum).
         const PHOTO_PRESETS = {
+            // Foto mesin: cukup untuk melihat kondisi umum (±40–60 KB)
             machine: {
-                maxDim: 800,
-                quality: 0.72,
+                maxDim: 720,
+                quality: 0.68,
                 minQuality: 0.5,
-                maxBytes: 90 * 1024
+                maxBytes: 60 * 1024
             },
+            // Foto part ber-angka (gauge/meter): sedikit lebih tajam supaya angka
+            // tetap terbaca, tapi kualitas minimum dijaga agar angka tidak blur (±35–50 KB)
             part: {
-                maxDim: 560,
-                quality: 0.70,
-                minQuality: 0.5,
-                maxBytes: 45 * 1024
+                maxDim: 640,
+                quality: 0.72,
+                minQuality: 0.55,
+                maxBytes: 50 * 1024
             }
         };
+
+        // Item wajib foto hanya jika standard-nya berisi angka (mis. "5 kgf/cm", "2.0 Bar", "≤ 90")
+        // dan item tersebut memang dicek hari ini (bukan auto-V weekly/monthly).
+        function standardHasNumber(standard) {
+            return /\d/.test(String(standard ?? ''));
+        }
+
+        function itemNeedsPhoto(item) {
+            return !item._autoResult && standardHasNumber(item.standard);
+        }
 
         function compressSourceToBlob(source, sw, sh, preset) {
             return new Promise(resolve => {
@@ -2317,9 +2357,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                         </div>`;
                 }
 
-                // Item auto-V (weekly/monthly belum jatuh tempo) tidak dicek hari ini → tanpa foto
-                const photoCell = item._autoResult ?
-                    `<span class="text-slate-300 text-xs" title="Tidak dicek hari ini">—</span>` :
+                // Foto hanya untuk item ber-angka yang dicek hari ini
+                const photoCell = !itemNeedsPhoto(item) ?
+                    `<span class="text-slate-300 text-xs" title="${item._autoResult ? 'Tidak dicek hari ini' : 'Tidak perlu foto (standard tanpa angka)'}">—</span>` :
                     `<div class="part-photo-cell" data-photo-idx="${idx}">
                         <button type="button" class="part-photo-btn" onclick="openCameraModal(${idx})"><i class="fas fa-camera"></i> Foto</button>
                     </div>`;
@@ -2436,8 +2476,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             }
 
             const allFilled = hiddens.every(h => h.value !== '-');
-            // Setiap part yang dicek hari ini wajib punya foto
-            const allPartPhotos = currentItems.every((it, idx) => it._autoResult || !!partPhotos[idx]);
+            // Hanya part ber-angka yang dicek hari ini wajib punya foto
+            const allPartPhotos = currentItems.every((it, idx) => !itemNeedsPhoto(it) || !!partPhotos[idx]);
             const allNotesFilled = hiddens.every(h => {
                 if (h.value === '-' || h.value === 'V') return true;
                 const noteEl = h.closest('.result-cell-wrap')?.querySelector('.note-input');
@@ -2532,7 +2572,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
             // Foto tiap part dikirim sebagai data URL (tidak kena batas max_file_uploads PHP)
             const photoJobs = [];
             currentItems.forEach((item, idx) => {
-                if (item._autoResult || !partPhotos[idx]) return;
+                if (!itemNeedsPhoto(item) || !partPhotos[idx]) return;
                 photoJobs.push(
                     blobToDataURL(partPhotos[idx].blob).then(dataUrl => fd.append('item_photo_' + item.id, dataUrl))
                 );
