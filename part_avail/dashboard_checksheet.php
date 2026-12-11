@@ -55,6 +55,10 @@ function resolveCategoryKey(string $machineType, string $dept, string $line, str
     return null;
 }
 
+// Batas keras ukuran foto yang boleh disimpan tanpa diproses ulang di server.
+// Foto dari halaman ini sudah dikompres browser (±50 KB), jadi 250 KB sudah sangat longgar.
+const MAX_RAW_PHOTO_BYTES = 250 * 1024;
+
 // ─── Helper: simpan gambar dengan kompresi (JPEG, resize bila perlu) ─────────
 // Browser sudah mengompres sebelum upload; fungsi ini jaring pengaman di server
 // supaya foto besar (mis. dari klien lama / request manual) tidak membebani storage.
@@ -72,28 +76,65 @@ function storeCompressedImage(string $binary, string $destDir, string $prefix, i
     }
     [$w, $h] = $info;
     $base = $prefix . date('Ymd_His') . '_' . bin2hex(random_bytes(4));
+    $path = $destDir . $base . '.jpg';
+    $needsWork = max($w, $h) > $maxDim || strlen($binary) > $keepBelowBytes || $mime !== 'image/jpeg';
 
-    $canReencode = function_exists('imagecreatefromstring') && function_exists('imagejpeg');
-    $needsWork   = max($w, $h) > $maxDim || strlen($binary) > $keepBelowBytes || $mime !== 'image/jpeg';
+    if ($needsWork) {
+        $scale = min(1, $maxDim / max($w, $h));
+        $nw = max(1, (int)round($w * $scale));
+        $nh = max(1, (int)round($h * $scale));
 
-    if ($canReencode && $needsWork) {
-        $srcImg = @imagecreatefromstring($binary);
-        if ($srcImg) {
-            $scale = min(1, $maxDim / max($w, $h));
-            $nw = max(1, (int)round($w * $scale));
-            $nh = max(1, (int)round($h * $scale));
-            $dst = imagecreatetruecolor($nw, $nh);
-            imagefill($dst, 0, 0, imagecolorallocate($dst, 255, 255, 255)); // latar putih utk PNG transparan
-            imagecopyresampled($dst, $srcImg, 0, 0, 0, 0, $nw, $nh, $w, $h);
-            $path = $destDir . $base . '.jpg';
-            $ok = imagejpeg($dst, $path, $quality);
-            imagedestroy($srcImg);
-            imagedestroy($dst);
-            if ($ok) return $base . '.jpg';
+        // 1) GD
+        if (function_exists('imagecreatefromstring') && function_exists('imagejpeg')) {
+            $srcImg = @imagecreatefromstring($binary);
+            if ($srcImg) {
+                $dst = imagecreatetruecolor($nw, $nh);
+                imagefill($dst, 0, 0, imagecolorallocate($dst, 255, 255, 255)); // latar putih utk PNG transparan
+                imagecopyresampled($dst, $srcImg, 0, 0, 0, 0, $nw, $nh, $w, $h);
+                imagedestroy($srcImg);
+                // Turunkan quality bertahap sampai <= keepBelowBytes (min q50)
+                $q = $quality;
+                do {
+                    ob_start();
+                    imagejpeg($dst, null, $q);
+                    $out = ob_get_clean();
+                    $q -= 8;
+                } while (strlen($out) > $keepBelowBytes && $q >= 50);
+                imagedestroy($dst);
+                if ($out !== '' && file_put_contents($path, $out) !== false) return $base . '.jpg';
+            }
+        }
+
+        // 2) Imagick (kalau server punya Imagick tapi tidak punya GD)
+        if (class_exists('Imagick')) {
+            try {
+                $im = new Imagick();
+                $im->readImageBlob($binary);
+                $im->setImageBackgroundColor('white');
+                $im = $im->mergeImageLayers(Imagick::LAYERMETHOD_FLATTEN);
+                $im->resizeImage($nw, $nh, Imagick::FILTER_LANCZOS, 1);
+                $im->stripImage();
+                $im->setImageFormat('jpeg');
+                $im->setImageCompressionQuality($quality);
+                if ($im->writeImage($path)) {
+                    $im->clear();
+                    return $base . '.jpg';
+                }
+            } catch (\Throwable $e) {
+                // lanjut ke fallback
+            }
         }
     }
 
-    // Fallback (GD tidak tersedia): simpan apa adanya
+    // 3) Fallback: simpan apa adanya — HANYA jika ukurannya memang sudah kecil
+    //    (foto dari halaman ini selalu sudah dikompres browser, ±50 KB).
+    //    Foto besar ditolak supaya storage server tidak membengkak.
+    if (strlen($binary) > MAX_RAW_PHOTO_BYTES) {
+        throw new RuntimeException(
+            'Ukuran foto terlalu besar (' . round(strlen($binary) / 1024) . ' KB). '
+            . 'Muat ulang halaman (Ctrl+F5) lalu ambil foto lagi.'
+        );
+    }
     $filename = $base . '.' . $allowed[$mime];
     if (file_put_contents($destDir . $filename, $binary) === false) {
         throw new RuntimeException('Gagal menyimpan foto ke server.');
@@ -1988,6 +2029,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                     if (blob && blob.size > preset.maxBytes && q > preset.minQuality) {
                         q = Math.max(preset.minQuality, q - 0.06);
                         attempt();
+                    } else if (blob && blob.size > preset.maxBytes && out.width > 400) {
+                        // Quality sudah minimum tapi masih besar → perkecil dimensi 15% lalu ulangi
+                        const nw = Math.round(out.width * 0.85);
+                        const nh = Math.round(out.height * 0.85);
+                        const tmp = document.createElement('canvas');
+                        tmp.width = nw;
+                        tmp.height = nh;
+                        const tctx = tmp.getContext('2d');
+                        tctx.imageSmoothingEnabled = true;
+                        tctx.imageSmoothingQuality = 'high';
+                        tctx.drawImage(out, 0, 0, nw, nh);
+                        out.width = nw;
+                        out.height = nh;
+                        ctx.drawImage(tmp, 0, 0);
+                        q = preset.quality;
+                        attempt();
                     } else {
                         resolve(blob);
                     }
@@ -2550,6 +2607,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_checksheet']))
                     auto: !!item._autoResult,
                 };
             });
+
+            // Pengaman: tolak foto yang tidak terkompres (mis. halaman versi lama ter-cache)
+            const MAX_PHOTO_BYTES = 250 * 1024;
+            const tooBig = [capturedPhotoBlob, ...Object.values(partPhotos).map(p => p.blob)]
+                .some(b => b && b.size > MAX_PHOTO_BYTES);
+            if (tooBig) {
+                showToast('Ada foto yang terlalu besar. Muat ulang halaman (Ctrl+F5) lalu ambil foto lagi.', 'error');
+                return;
+            }
 
             const btn = document.getElementById('btn-submit');
             btn.innerHTML = '<i class="fas fa-spinner fa-spin text-xs"></i> Menyimpan...';
